@@ -1,6 +1,6 @@
 {
   "name": "dsh-podbridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "把聊天客户端的消息投进 DSH 会话，把会话回复推回客户端（协议见 docs/podbridge-协议-v1.md）",

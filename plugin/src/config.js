@@ -21,7 +21,15 @@ export const DEFAULT_SPLIT_PROMPT =
 /** 出厂默认。 */
 export const DEFAULTS = Object.freeze({
   enabled: false,
+  /** 旧版单会话绑定；V2 起只作迁移来源，实际投递以 bindings 为准 */
   sessionId: '',
+  /**
+   * 会话 ↔ chatId 配对表（V2）。
+   *
+   * chatId 由**客户端生成**（8 位数字，像 QQ 号），桥接只负责"这个 chatId 投给哪个会话"。
+   * 同一 chatId 不能出现两行（否则投递不知给谁）；同一 sessionId 允许多行（多设备）。
+   */
+  bindings: [],
   listenPort: 8787,
   messageMaxChars: 4000,
   debounceEnabled: true,
@@ -127,6 +135,35 @@ export function validatePatch(patch) {
       else value[key] = raw
       continue
     }
+    if (key === 'bindings') {
+      if (!Array.isArray(raw)) {
+        errors[key] = '必须是数组'
+        continue
+      }
+      if (raw.length > 50) {
+        errors[key] = '最多 50 条配对'
+        continue
+      }
+      const rows = []
+      const seen = new Set()
+      let bad = null
+      for (const [index, item] of raw.entries()) {
+        if (!item || typeof item !== 'object') { bad = `第 ${index + 1} 条不是对象`; break }
+        const chatId = String(item.chatId ?? '').trim()
+        const sessionId = String(item.sessionId ?? '').trim()
+        const label = String(item.label ?? '').trim()
+        if (chatId === '') { bad = `第 ${index + 1} 条缺 chatId`; break }
+        if (chatId.length > 64) { bad = `第 ${index + 1} 条的 chatId 过长`; break }
+        if (sessionId === '') { bad = `第 ${index + 1} 条缺会话`; break }
+        if (label.length > 64) { bad = `第 ${index + 1} 条的备注过长`; break }
+        if (seen.has(chatId)) { bad = `chatId「${chatId}」出现了两次`; break }
+        seen.add(chatId)
+        rows.push({ chatId, sessionId, label })
+      }
+      if (bad) errors[key] = bad
+      else value[key] = rows
+      continue
+    }
     if (key === 'fileDir') {
       if (typeof raw !== 'string') errors[key] = '必须是字符串'
       else if (raw.length > 500) errors[key] = '路径过长'
@@ -184,4 +221,30 @@ export function saveSettings(file, settings) {
   const tmp = `${file}.tmp`
   fs.writeFileSync(tmp, JSON.stringify(settings, null, 2), 'utf8')
   fs.renameSync(tmp, file)
+}
+
+/**
+ * 生效的配对表 = 设置里那一张表。
+ *
+ * V2 之后不存在"隐式配对"：chatId 由客户端生成、由人抄进设置页，
+ * 桥接不替任何人猜"该投给哪个会话"。
+ */
+export function effectiveBindings(settings) {
+  return Array.isArray(settings?.bindings) ? settings.bindings : []
+}
+
+/** 按 chatId 找配对；找不到返回 null。 */
+export function bindingOf(settings, chatId) {
+  const want = String(chatId ?? '').trim()
+  if (want === '') return null
+  return effectiveBindings(settings).find((row) => row.chatId === want) ?? null
+}
+
+/** 按会话找所有 chatId（多设备时一个会话会对应多条）。 */
+export function chatIdsOf(settings, sessionId) {
+  const want = String(sessionId ?? '').trim()
+  if (want === '') return []
+  return effectiveBindings(settings)
+    .filter((row) => row.sessionId === want)
+    .map((row) => row.chatId)
 }

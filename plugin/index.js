@@ -14,7 +14,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 
-import { DEFAULTS, defaultAllowDirs, defaultFileDir, loadSettings, saveSettings, validatePatch } from './src/config.js'
+import { DEFAULTS, bindingOf, chatIdsOf, defaultAllowDirs, defaultFileDir, effectiveBindings, loadSettings, saveSettings, validatePatch } from './src/config.js'
 import { createAuth } from './src/auth.js'
 import { createHub } from './src/hub.js'
 import { createFiles } from './src/files.js'  // 文件存盘
@@ -83,27 +83,57 @@ export function apply(ctx) {
 
   // 消息编号持久化：桥接重启后接着数，避免和客户端缓存里的旧 seq 撞号
   const HUB_STATE_FILE = path.join(dataDir, 'hub-state.json')
-  let persistedSeq = 0
+  // V2：每个对话各自一条数轴，持久化成 { seqs: { chatId: n } }
+  // 旧文件是 { lastSeq: n }（单对话时代的产物）：无法判断归属，忽略即可。
+  let persistedSeqs = {}
   try {
     const parsed = JSON.parse(fs.readFileSync(HUB_STATE_FILE, 'utf8'))
-    persistedSeq = Math.max(0, Number(parsed?.lastSeq) || 0)
+    if (parsed && typeof parsed.seqs === 'object' && parsed.seqs !== null) {
+      for (const [chatId, value] of Object.entries(parsed.seqs)) {
+        const n = Math.max(0, Number(value) || 0)
+        if (n > 0) persistedSeqs[String(chatId)] = n
+      }
+    } else if (parsed?.lastSeq) {
+      // 旧格式是单对话水位；V2 无法判断它属于哪个 chatId，直接忽略
+      log('warn', 'hub-state.json 是旧的单对话格式，已忽略（各对话会从 1 重新开始编号）')
+    }
   } catch {
     // 首次运行或文件损坏：从 0 开始
   }
   let seqSaveTimer = null
-  function saveSeq(value) {
+  let seqDirty = false
+  function saveSeq() {
+    seqDirty = true
     if (seqSaveTimer) return
     seqSaveTimer = setTimeout(() => {
       seqSaveTimer = null
+      if (!seqDirty) return
+      seqDirty = false
       try {
-        fs.writeFileSync(HUB_STATE_FILE, JSON.stringify({ lastSeq: value }), 'utf8')
+        fs.writeFileSync(HUB_STATE_FILE, JSON.stringify({ seqs: hub.lastSeqByChat() }), 'utf8')
       } catch (error) {
         log('warn', `写 hub-state.json 失败：${error?.message ?? error}`)
       }
     }, 1000)
     seqSaveTimer.unref?.()
   }
-  const hub = createHub({ clock, initialSeq: persistedSeq, onSeq: saveSeq })
+  const hub = createHub({ clock, initialSeqs: persistedSeqs, onSeq: saveSeq })
+
+  /** 生效的配对表（bindings 为空时回落到旧 sessionId）。 */
+  function bindingsNow() {
+    return effectiveBindings(settings)
+  }
+
+  /**
+   * 默认对话：配对表的第一行。
+   *
+   * `/health`、`/history` 不带参数时、发文件端点不带 chatId 时用它。
+   * 没有任何配对时返回空串，调用方要按"没有默认目标"处理。
+   */
+  function primaryChatId() {
+    const rows = bindingsNow()
+    return rows.length > 0 ? rows[0].chatId : ''
+  }
 
   /** 文件存储：配置改了目录/上限后重建。 */
   function makeFiles() {
@@ -225,17 +255,20 @@ export function apply(ctx) {
   }
 
   // ── 投递到会话 ─────────────────────────────────────────────────────────
-  /** @returns {Promise<{ok: boolean, error?: string}>} */
-  async function deliverToSession(text, requestId) {
+  /**
+   * 投递文本到指定会话。
+   * @returns {Promise<{ok: boolean, error?: string}>}
+   */
+  async function deliverToSession(sessionId, text, requestId) {
     const sessionController = ctx.get('sessionController')
     if (typeof sessionController?.prompt !== 'function') {
       return { ok: false, error: 'sessionController 不可用' }
     }
-    if (!settings.sessionId) return { ok: false, error: '未绑定会话' }
+    if (!sessionId) return { ok: false, error: '未绑定会话' }
     try {
       await sessionController.prompt(
         {
-          sessionId: settings.sessionId,
+          sessionId,
           requestId,
           mode: 'queue',
           content: [{ type: 'text', text }],
@@ -249,65 +282,75 @@ export function apply(ctx) {
     }
   }
 
-  // ── 入站聚合（设计需求 3.4）────────────────────────────────────────────
-  // 满足任一条件就把攒下的消息合成一次投递：
-  //   · 静默 silenceSec 秒（每条新消息重置）
+  // ── 入站聚合（V2：每个 chat 各自计时与入队）──────────────────────────────
+  // 满足任一条件就把该对话攒下的消息合成一次投递：
+  //   · 静默 silenceSec 秒（该对话每条新消息重置）
   //   · 窗口总时长 maxWindowSec 秒
   //   · 攒满 maxMsgs 条
-  // 目的：先发表情再打字时，不会出现"表情回一句、后面的话又回一句"。
-  const inbound = { items: [], windowStartAt: 0, timer: null, flushing: false }
+  //
+  // **参数是全局一套，但计时与队列按 chatId 分开**：
+  // A 对话的消息不会被 B 的流量提前冲掉，也不会被 B 的静默拖住。
+  /** @type {Map<string, {items: object[], windowStartAt: number, timer: any, flushing: boolean}>} */
+  const inboundByChat = new Map()
 
-  function clearInboundTimer() {
-    if (inbound.timer) {
-      clearTimeout(inbound.timer)
-      inbound.timer = null
+  function inboundOf(chatId) {
+    let state = inboundByChat.get(chatId)
+    if (!state) {
+      state = { items: [], windowStartAt: 0, timer: null, flushing: false }
+      inboundByChat.set(chatId, state)
+    }
+    return state
+  }
+
+  function clearInboundTimer(state) {
+    if (state.timer) {
+      clearTimeout(state.timer)
+      state.timer = null
     }
   }
 
-  // ── 分段约定：注册到「绑定的那个 agent」的系统提示 ──────────────────────
+  // ── 分段约定：注册到「每个已绑定会话」的系统提示 ────────────────────────
   //
   // 为什么不用 prompt 里附一句：上下文压缩会把那条说明压掉，模型随后就"忘了"约定。
   // 系统提示的 section **每一步都会重新装配**，压缩不掉。
   //
   // 为什么不用全局 section：`systemPrompt.section()` 注册在调用者作用域，
   // 插件在根作用域注册就会污染所有会话（包括开发会话）。
-  // 为什么不用 `system-prompt/assemble` 瀑布：它是**按作用域过滤**派发的，
-  // 根作用域监听收不到 agent 的装配；要 hook 就得注册到 agent.ctx，
-  // 那和直接注册 section 是同一件事、同一生命周期。
   const SPLIT_SECTION_NAME = 'podbridge-split'
-  let splitSectionReady = false
-  /** 注册返回的 disposer：卸载时必须调用，否则 section 会留在 agent 作用域里。 */
-  let splitSectionDisposer = null
+  /** sessionId -> disposer */
+  const splitDisposers = new Map()
+  /** 已经给哪些对话附过一次兜底说明（拿不到 agent 作用域时用） */
+  const hintDelivered = new Set()
 
-  function disposeSplitSection() {
-    try {
-      splitSectionDisposer?.()
-    } catch {
-      // 作用域可能已随 agent 销毁
+  function disposeSplitSections() {
+    for (const [sessionId, dispose] of splitDisposers) {
+      try {
+        dispose?.()
+      } catch {
+        // 作用域可能已随 agent 销毁
+      }
+      splitDisposers.delete(sessionId)
     }
-    splitSectionDisposer = null
-    splitSectionReady = false
   }
 
   function registerSplitSection(agent) {
-    if (splitSectionReady) return
-    const text = String(settings.splitPrompt ?? '').trim()
-    if (!text) return // 管理员清空了提示 → 不注入
+    const sessionId = String(agent?.id ?? '')
+    if (sessionId === '' || splitDisposers.has(sessionId)) return
+    const promptText = String(settings.splitPrompt ?? '').trim()
+    if (!promptText) return // 管理员清空了提示 → 不注入
     const target = agent?.ctx?.systemPrompt
     if (!target || typeof target.section !== 'function') return
     try {
-      splitSectionDisposer = target.section({
-        name: SPLIT_SECTION_NAME,
-        order: 900,
-        text,
-      }) ?? null
-      splitSectionReady = true
-      log('info', `分段提示已注册到绑定会话（${text.length} 字，压缩后仍有效）`)
+      const dispose = target.section({ name: SPLIT_SECTION_NAME, order: 900, text: promptText }) ?? null
+      splitDisposers.set(sessionId, dispose)
+      log('info', `分段提示已注册到会话 ${sessionId.slice(0, 12)}（${promptText.length} 字，压缩后仍有效）`)
     } catch (error) {
       const message = String(error?.message ?? error)
       if (message.includes('already registered')) {
         // 上一代插件实例注册的 section 会在 agent 作用域里残留（旧版本没保存 disposer）。
         // 它不致命：功能仍在，只是文本是注册那一刻的版本；agent 重建后自然清理。
+        // 记一个空标记：表示"这个会话已经有 section"，否则每轮都会给消息尾巴追加兜底说明。
+        splitDisposers.set(sessionId, null)
         log('warn', '分段提示已存在（上一代实例残留），本次沿用旧文本；重启 DSH 或会话重建后会用新文本')
       } else {
         log('warn', `分段提示注册失败：${message}`)
@@ -315,96 +358,102 @@ export function apply(ctx) {
     }
   }
 
-  function ensureSplitSection() {
-    if (splitSectionReady) return
+  function ensureSplitSections() {
     const agents = ctx.get('agents')
-    registerSplitSection(agents?.get?.(settings.sessionId))
+    for (const row of bindingsNow()) registerSplitSection(agents?.get?.(row.sessionId))
   }
 
   /** 配置里的提示文本变了 → 先撤旧的再注册新的。 */
-  function refreshSplitSection() {
+  function refreshSplitSections() {
     const agents = ctx.get('agents')
-    const agent = agents?.get?.(settings.sessionId)
-    disposeSplitSection()
-    registerSplitSection(agent)
+    disposeSplitSections()
+    for (const row of bindingsNow()) registerSplitSection(agents?.get?.(row.sessionId))
   }
 
   // 会话恢复/新建时补挂：agent 可能在插件加载之后才出现
   const offAgentCreated = ctx.on('agent/created', (agent) => {
-    if (agent?.id === settings.sessionId) registerSplitSection(agent)
+    const sessionId = String(agent?.id ?? '')
+    if (sessionId === '') return
+    if (bindingsNow().some((row) => row.sessionId === sessionId)) registerSplitSection(agent)
   })
 
-  // 回退用：拿不到 agent 作用域时，本进程第一条投递附一次说明（仍然用可配置文本）
-  let hintDelivered = false
-
-  async function flushInbound(trigger) {
-    clearInboundTimer()
-    if (inbound.flushing) return
-    const items = inbound.items
-    inbound.items = []
-    inbound.windowStartAt = 0
+  async function flushInbound(chatId, trigger) {
+    const state = inboundOf(chatId)
+    clearInboundTimer(state)
+    if (state.flushing) return
+    const items = state.items
+    state.items = []
+    state.windowStartAt = 0
     if (items.length === 0) return
 
-    inbound.flushing = true
+    state.flushing = true
     try {
       if (!settings.enabled) {
-        hub.publish('system', '桥接已关闭，消息未投递')
+        hub.publish('system', '桥接已关闭，消息未投递', { chatId })
         return
       }
-      ensureSplitSection()
-      let text = renderBatch(items, { gapSec: settings.silenceSec })
+      const binding = bindingOf(settings, chatId)
+      if (!binding) {
+        log('warn', `对话 ${chatId} 没有配对，${items.length} 条消息未投递`)
+        hub.publish('system', '这个对话没有配对到任何会话（去设置页登记 chatId）', { chatId })
+        return
+      }
+      ensureSplitSections()
+      let payload = renderBatch(items, { gapSec: settings.silenceSec })
       const fallback = String(settings.splitPrompt ?? '').trim()
-      if (!splitSectionReady && !hintDelivered && fallback) {
-        text += `\n（桥接说明，仅此一次：${fallback}）`
-        hintDelivered = true
+      if (!splitDisposers.has(binding.sessionId) && !hintDelivered.has(chatId) && fallback) {
+        payload += `\n（桥接说明，仅此一次：${fallback}）`
+        hintDelivered.add(chatId)
       }
       const requestId = items[0].clientMsgId || `pod_${Date.now()}`
-      const result = await deliverToSession(text, requestId)
+      const result = await deliverToSession(binding.sessionId, payload, requestId)
       if (!result.ok) {
-        log('warn', `投递失败：${result.error}`)
-        hub.publish('system', `投递失败：${result.error}`)
+        log('warn', `投递失败（${chatId}）：${result.error}`)
+        hub.publish('system', `投递失败：${result.error}`, { chatId })
         return
       }
-      log('info', `聚合投递（${trigger}）：${items.length} 条 → ${text.slice(0, 50)}`)
+      log('info', `聚合投递（${chatId} ${trigger}）：${items.length} 条 → ${payload.slice(0, 50)}`)
     } catch (error) {
       log('warn', `聚合投递异常：${error?.message ?? error}`)
     } finally {
-      inbound.flushing = false
+      state.flushing = false
     }
   }
 
-  function scheduleInbound() {
-    clearInboundTimer()
+  function scheduleInbound(chatId) {
+    const state = inboundOf(chatId)
+    clearInboundTimer(state)
     const now = clock.now()
     const silence = Math.max(0, settings.silenceSec) * 1000
     let delay = silence
     if (settings.maxWindowSec > 0) {
-      const windowLeft = inbound.windowStartAt + settings.maxWindowSec * 1000 - now
+      const windowLeft = state.windowStartAt + settings.maxWindowSec * 1000 - now
       if (windowLeft <= 0) {
-        void flushInbound('window')
+        void flushInbound(chatId, 'window')
         return
       }
       delay = Math.min(delay, windowLeft)
     }
     if (delay <= 0) {
-      void flushInbound('immediate')
+      void flushInbound(chatId, 'immediate')
       return
     }
-    inbound.timer = setTimeout(() => {
-      void flushInbound('silence')
+    state.timer = setTimeout(() => {
+      void flushInbound(chatId, 'silence')
     }, delay)
-    inbound.timer.unref?.()
-    if (inbound.items.length >= settings.maxMsgs) void flushInbound('count')
+    state.timer.unref?.()
+    if (state.items.length >= settings.maxMsgs) void flushInbound(chatId, 'count')
   }
 
-  function queueInbound(text, clientMsgId, attachments = []) {
-    if (inbound.items.length === 0) inbound.windowStartAt = clock.now()
+  function queueInbound(chatId, text, clientMsgId, attachments = []) {
+    const state = inboundOf(chatId)
+    if (state.items.length === 0) state.windowStartAt = clock.now()
     // 附件跟着消息一起进聚合缓冲：文本 + 附件在同一次投递里给模型
-    inbound.items.push({ text, at: clock.now(), clientMsgId, attachments })
+    state.items.push({ text, at: clock.now(), clientMsgId, attachments })
     // 记下入队与窗口起点，便于事后核对"静默到底从哪条算起"
-    const offset = ((clock.now() - inbound.windowStartAt) / 1000).toFixed(1)
-    log('info', `入队 #${inbound.items.length}（窗口 +${offset}s）：${text.slice(0, 30)}`)
-    scheduleInbound()
+    const offset = ((clock.now() - state.windowStartAt) / 1000).toFixed(1)
+    log('info', `入队 ${chatId} #${state.items.length}（窗口 +${offset}s）：${text.slice(0, 30)}`)
+    scheduleInbound(chatId)
   }
 
   // ── 客户端服务面（自有端口）────────────────────────────────────────────
@@ -421,12 +470,17 @@ export function apply(ctx) {
     }
 
     if (url.pathname === '/health') {
+      const rows = bindingsNow()
       sendJson(res, 200, {
         ok: true,
         enabled: settings.enabled,
-        bound: Boolean(settings.sessionId),
+        bound: rows.length > 0,
+        chats: rows.length,
         clients: hub.clientCount(),
-        lastSeq: hub.lastSeq(),
+        lastSeq: hub.lastSeq(primaryChatId()),
+        lastSeqByChat: Object.fromEntries(
+          bindingsNow().map((row) => [row.chatId, hub.lastSeq(row.chatId)]),
+        ),
       })
       return
     }
@@ -444,7 +498,7 @@ export function apply(ctx) {
         return
       }
       log('info', `配对成功：${String(body.deviceName ?? '').slice(0, 40) || '未命名设备'}`)
-      sendJson(res, 200, { ok: true, token: result.token, chatId: 'private' })
+      sendJson(res, 200, { ok: true, token: result.token })
       return
     }
 
@@ -465,6 +519,7 @@ export function apply(ctx) {
         return
       }
       const items = hub.history({
+        chatId: url.searchParams.get('chatId') ?? primaryChatId(),
         beforeSeq: Number(url.searchParams.get('beforeSeq') ?? 0),
         limit: Number(url.searchParams.get('limit') ?? 50),
       })
@@ -531,10 +586,11 @@ export function apply(ctx) {
       try {
         const data = fs.readFileSync(meta.path)
         res.writeHead(200, {
+          // 网页版（http://127.0.0.1:8899）要从这里取图，没有 CORS 头浏览器会直接拦掉
+          ...CONFIG_CORS,
           'content-type': meta.mime,
           'content-length': String(data.length),
           'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(meta.name)}`,
-          'cache-control': 'no-store',
         })
         res.end(data)
       } catch (error) {
@@ -557,6 +613,20 @@ export function apply(ctx) {
       const body = await readJson(req)
       const text = String(body.text ?? '').trim()
       const clientMsgId = String(body.clientMsgId ?? '')
+
+      // V2：chatId 必填，没有"默认对话"可以兜底
+      const chatId = String(body.chatId ?? '').trim()
+      const binding = chatId === '' ? null : bindingOf(settings, chatId)
+      if (!binding) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'unknown_chat',
+          hint: chatId === ''
+            ? '客户端没有带 chatId（联系人资料页能看到自己的 chatId）'
+            : `对话「${chatId}」没有在桥接设置里登记`,
+        })
+        return
+      }
 
       // 附件：只认已上传的 id，防止客户端伪造任意路径
       const attachments = []
@@ -584,24 +654,28 @@ export function apply(ctx) {
       }
 
       if (!settings.enabled) {
-        hub.publish('system', '桥接已关闭，消息未投递')
+        hub.publish('system', '桥接已关闭，消息未投递', { chatId })
         sendJson(res, 200, { ok: true, delivered: false })
         return
       }
       if (text.length > settings.messageMaxChars) {
-        hub.publish('system', `消息超过 ${settings.messageMaxChars} 字，未投递`)
+        hub.publish('system', `消息超过 ${settings.messageMaxChars} 字，未投递`, { chatId })
         sendJson(res, 200, { ok: true, delivered: false })
         return
       }
 
       // 先回显：所有在线设备立刻看到自己发的消息（附件也要带上，否则图片消息回显成空）
-      hub.publish('user', text, { attachments })
+      hub.publish('user', text, { chatId, attachments })
 
       if (!settings.debounceEnabled) {
-        const delivered = await deliverToSession(renderInbound(text), clientMsgId || `pod_${Date.now()}`)
+        const delivered = await deliverToSession(
+          binding.sessionId,
+          renderInbound(text),
+          clientMsgId || `pod_${Date.now()}`,
+        )
         if (!delivered.ok) {
-          log('warn', `投递失败：${delivered.error}`)
-          hub.publish('system', `投递失败：${delivered.error}`)
+          log('warn', `投递失败（${chatId}）：${delivered.error}`)
+          hub.publish('system', `投递失败：${delivered.error}`, { chatId })
           sendJson(res, 200, { ok: true, delivered: false })
           return
         }
@@ -611,8 +685,8 @@ export function apply(ctx) {
       }
 
       // 聚合模式：先进缓冲，窗口结束后统一投递
-      queueInbound(text, clientMsgId, attachments)
-      sendJson(res, 200, { ok: true, queued: true })
+      queueInbound(chatId, text, clientMsgId, attachments)
+      sendJson(res, 200, { ok: true, queued: true, chatId })
       return
     }
 
@@ -630,22 +704,36 @@ export function apply(ctx) {
     })
     res.write(': connected\n\n')
 
-    const since = Number(url.searchParams.get('since') ?? 0)
+    // since：单个数字（旧客户端，只针对主对话）或 JSON 映射 {chatId: seq}
+    const rawSince = String(url.searchParams.get('since') ?? '').trim()
+    let since = 0
+    if (rawSince.startsWith('{')) {
+      try {
+        since = JSON.parse(rawSince)
+      } catch {
+        since = 0
+      }
+    } else {
+      since = Number(rawSince) || 0
+    }
+
+    const rows = bindingsNow()
     res.write(
       `data: ${JSON.stringify({
         type: 'welcome',
-        chatId: 'private',
-        lastSeq: hub.lastSeq(),
+        chats: rows.map((row) => ({ chatId: row.chatId, lastSeq: hub.lastSeq(row.chatId) })),
+        lastSeq: hub.lastSeq(primaryChatId()),
         serverTime: clock.now(),
       })}\n\n`,
     )
 
     const backlog = hub.backlogSince(since)
     if (backlog === null) {
+      const chatId = primaryChatId()
       res.write(
         `data: ${JSON.stringify({
           type: 'msg',
-          message: { chatId: 'private', seq: hub.lastSeq(), role: 'system', text: '部分历史缺失', at: clock.now() },
+          message: { chatId, seq: hub.lastSeq(chatId), role: 'system', text: '部分历史缺失', at: clock.now() },
         })}\n\n`,
       )
     } else {
@@ -681,34 +769,75 @@ export function apply(ctx) {
   // ── 自有 HTTP 服务 ──────────────────────────────────────────────────────
   let server = null
   let listeningPort = 0
+  /** 非空表示这次没监听成功（设置页会用红字提示） */
+  let listenError = ''
+
+  /**
+   * 关掉上一代实例残留的监听。
+   *
+   * 为什么需要：插件重载时 dispose 不一定触发（实测日志里从没出现"已卸载"），
+   * 旧代的 http.Server 会一直占着 8787，新代 listen 必然 EADDRINUSE。
+   * 所以把 server 挂到 globalThis 上，新代启动前主动关掉它。
+   */
+  function takeOverPreviousServer() {
+    const previous = globalThis.__podbridgeLive
+    if (!previous) return false
+    globalThis.__podbridgeLive = null
+    try {
+      previous.closeAll?.()
+    } catch {
+      // 旧代可能已失效
+    }
+    try {
+      previous.server?.closeAllConnections?.()
+    } catch {
+      // 同上
+    }
+    try {
+      previous.server?.close()
+    } catch {
+      // 同上
+    }
+    return true
+  }
 
   function startServer() {
     if (server) return
+    if (takeOverPreviousServer()) log('info', '已接管上一代实例的监听（重载残留）')
     server = http.createServer((req, res) => {
       handleClientRequest(req, res).catch((error) => {
         log('warn', `请求处理异常：${error?.message ?? error}`)
         sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
       })
     })
-    // 重载插件时旧监听可能还没释放（Windows 上尤其明显），重试几次
+    // 重载插件时旧监听可能还没释放（Windows 上尤其明显）。
+    // 这里给足 15 秒：SSE 是长连接，旧实例释放端口需要时间。
     let listenRetries = 0
+    listenError = ''
     server.on('error', (error) => {
-      if (error?.code === 'EADDRINUSE' && listenRetries < 5) {
+      if (error?.code === 'EADDRINUSE' && listenRetries < 15) {
         listenRetries += 1
-        log('warn', `端口 ${settings.listenPort} 被占用，${listenRetries} 次重试…`)
+        if (listenRetries === 1) log('warn', `端口 ${settings.listenPort} 被占用，开始重试（最多 15 次）…`)
         setTimeout(() => {
           try {
             server.listen(settings.listenPort, '0.0.0.0')
           } catch {
             // 下次 error 事件再试
           }
-        }, 400 * listenRetries)
+        }, 1000)
         return
       }
+      listenError = `端口 ${settings.listenPort} 被占用（${error?.message ?? error}）`
       log('error', `监听 ${settings.listenPort} 失败：${error?.message ?? error}`)
     })
     server.listen(settings.listenPort, '0.0.0.0', () => {
       listeningPort = settings.listenPort
+      listenError = ''
+      // 供下一代接管（dispose 不保证触发，见 takeOverPreviousServer）
+      globalThis.__podbridgeLive = {
+        server,
+        closeAll: () => hub.closeAll('replaced'),
+      }
       log('info', `桥接服务已启动：http://0.0.0.0:${listeningPort}`)
     })
   }
@@ -725,6 +854,7 @@ export function apply(ctx) {
       // 老版本 Node 没有这个方法，退回普通 close
     }
     closing.close()
+    if (globalThis.__podbridgeLive?.server === closing) globalThis.__podbridgeLive = null
     server = null
     listeningPort = 0
   }
@@ -748,7 +878,9 @@ export function apply(ctx) {
   function currentConfig() {
     return {
       enabled: settings.enabled,
+      // 旧字段：只读镜像，V2 起投递以 bindings 为准
       sessionId: settings.sessionId,
+      bindings: bindingsNow(),
       listenPort: settings.listenPort,
       messageMaxChars: settings.messageMaxChars,
       debounceEnabled: settings.debounceEnabled,
@@ -762,7 +894,8 @@ export function apply(ctx) {
 
   function runtimeView() {
     return {
-      listening: Boolean(server),
+      listening: Boolean(server) && listeningPort > 0,
+      listenError,
       port: listeningPort,
       clients: hub.clientCount(),
       lastSeq: hub.lastSeq(),
@@ -817,7 +950,7 @@ export function apply(ctx) {
                 // 换绑定 → 工作区缓存立刻失效，否则白名单会继续用旧会话的 cwd
                 cwdCache = { at: 0, value: '' }
               }
-              if (rebind || promptChanged) refreshSplitSection()
+              if (rebind || promptChanged) refreshSplitSections()
               log('info', `配置已更新：${Object.keys(checked.value).join(',') || '(无变化)'}`)
               sendJson(res, 200, { ok: true, config: currentConfig(), runtime: runtimeView() })
               return
@@ -985,12 +1118,19 @@ export function apply(ctx) {
             return
           }
           try {
+            const wanted = String(body?.chatId ?? '').trim()
+            const chatId = wanted || primaryChatId()
+            if (!bindingOf(settings, chatId)) {
+              sendJson(res, 400, { ok: false, error: 'unknown_chat', hint: `对话「${chatId}」没有在桥接设置里登记` })
+              return
+            }
             const meta = await deliverLocalFile(body?.path)
             const caption = String(body?.caption ?? '').trim()
             hub.publish('agent', caption, {
+              chatId,
               attachments: [{ id: meta.id, name: meta.name, size: meta.size, mime: meta.mime }],
             })
-            log('info', `端点发送文件 ${meta.name} → 客户端`)
+            log('info', `端点发送文件 ${meta.name} → 客户端（${chatId}）`)
             sendJson(res, 200, { ok: true, id: meta.id, name: meta.name, size: meta.size, mime: meta.mime })
           } catch (error) {
             sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
@@ -1004,22 +1144,28 @@ export function apply(ctx) {
   // 让模型能把本地文件发到 Pod App。
   // 安全：路径白名单（默认开），列表来自配置；**模型无法修改配置**，
   // 关闭白名单只能在设置页由人操作。
-  /** 绑定会话的工作目录（默认白名单要用它）。60 秒缓存，失败不缓存。 */
-  let cwdCache = { at: 0, value: '' }
-  async function boundSessionCwd() {
-    if (!settings.sessionId) return ''
+  /** 所有已绑定会话的工作目录（默认白名单要用它们）。60 秒缓存，失败不缓存。 */
+  let cwdCache = { at: 0, value: [] }
+  async function boundSessionCwds() {
+    const rows = bindingsNow()
+    if (rows.length === 0) return []
     if (clock.now() - cwdCache.at < 60_000) return cwdCache.value
     try {
       const sc = ctx.get('sessionController')
-      if (typeof sc?.list !== 'function') return ''
+      if (typeof sc?.list !== 'function') return []
       const value = await sc.list({}, AbortSignal.timeout(5000))
-      const item = (value?.items ?? []).find((one) => String(one?.sessionId) === String(settings.sessionId))
-      cwdCache = { at: clock.now(), value: typeof item?.cwd === 'string' ? item.cwd : '' }
-      if (!item) log('warn', '绑定会话不在列表里: ' + settings.sessionId)
-      return cwdCache.value
+      const items = value?.items ?? []
+      const dirs = []
+      for (const row of rows) {
+        const item = items.find((one) => String(one?.sessionId) === String(row.sessionId))
+        if (item && typeof item.cwd === 'string' && item.cwd) dirs.push(item.cwd)
+        else log('warn', `绑定会话不在列表里：${row.sessionId.slice(0, 12)}`)
+      }
+      cwdCache = { at: clock.now(), value: dirs }
+      return dirs
     } catch (error) {
       log('warn', `取会话工作区失败：${error?.message ?? error}`)
-      return ''
+      return []
     }
   }
   function registerSendFileTool() {
@@ -1057,9 +1203,9 @@ export function apply(ctx) {
         .map((line) => line.trim())
         .filter(Boolean)
       const base = configured.length > 0 ? configured : defaultAllowDirs()
-      const sessionCwd = await boundSessionCwd()
+      const sessionCwds = await boundSessionCwds()
       // 文件目录本身永远允许：把收到的文件再发回去是常见需求
-      const allow = [...new Set([...base, ...(sessionCwd ? [sessionCwd] : []), files.root])].map((line) => path.resolve(line))
+      const allow = [...new Set([...base, ...sessionCwds, files.root])].map((line) => path.resolve(line))
       const allowed = allow.some((dir) => abs === dir || abs.startsWith(dir + path.sep))
       if (!allowed) {
         throw new Error(`路径不在白名单内（${allow.join('、') || '未配置'}）`)
@@ -1103,12 +1249,15 @@ export function apply(ctx) {
       },
       async execute(args, exec) {
         // 归属校验放在运行期（对齐 qqbot 的做法）：工具对所有会话可见，
-        // 但只有桥接绑定的那个会话能真正发送。
-        const bound = String(settings.sessionId ?? '')
+        // 但只有**在 bindings 里登记过**的会话能真正发送，且只能发到自己那个对话。
         const caller = String(exec?.agent?.id ?? '')
-        if (bound === '' || caller !== bound) {
+        const chatIds = chatIdsOf(settings, caller)
+        if (chatIds.length === 0) {
+          const known = bindingsNow()
+            .map((row) => row.sessionId.slice(0, 12))
+            .join(', ')
           throw new Error(
-            `pod_send_file: 只对桥接绑定的会话开放（当前会话 ${caller.slice(0, 12) || '未知'}，绑定 ${bound.slice(0, 12) || '未设置'}）`,
+            `pod_send_file: 当前会话没有在桥接里登记（会话 ${caller.slice(0, 12) || '未知'}；已登记：${known || '无'}）`,
           )
         }
 
@@ -1119,8 +1268,14 @@ export function apply(ctx) {
           throw new Error(`pod_send_file: ${error?.message ?? error}`)
         }
         const caption = String(args?.caption ?? '').trim()
-        hub.publish('agent', caption, { attachments: [{ id: meta.id, name: meta.name, size: meta.size, mime: meta.mime }] })
-        log('info', `已发送文件 ${meta.name} → 客户端`)
+        // 一个会话可能对应多个 chatId（多设备）：逐个投递，各自独立 seq
+        for (const chatId of chatIds) {
+          hub.publish('agent', caption, {
+            chatId,
+            attachments: [{ id: meta.id, name: meta.name, size: meta.size, mime: meta.mime }],
+          })
+        }
+        log('info', `已发送文件 ${meta.name} → 客户端（${chatIds.join(', ')}）`)
         return { fileName: meta.name, fileSize: meta.size, fileId: meta.id }
       },
     })
@@ -1140,10 +1295,12 @@ export function apply(ctx) {
       seenEventTypes.add(type)
       log('info', `收到会话事件类型：${type}（session=${session?.id ?? '?'}）`)
     }
-    if (!session || String(session.id) !== String(settings.sessionId)) {
+    const sessionId = String(session?.id ?? '')
+    const chatIds = chatIdsOf(settings, sessionId)
+    if (!session || chatIds.length === 0) {
       if (!loggedMismatch) {
         loggedMismatch = true
-        log('warn', `会话不匹配：事件来自 ${session?.id ?? '?'}，绑定的是 ${settings.sessionId}`)
+        log('warn', `会话不匹配：事件来自 ${sessionId || '?'}，已登记的会话：${bindingsNow().map((r) => r.sessionId.slice(0, 12)).join(', ') || '无'}`)
       }
       return
     }
@@ -1154,8 +1311,10 @@ export function apply(ctx) {
       log('warn', 'assistant/message 里没取到文本')
       return
     }
-    log('info', `推送回复（${text.length} 字，客户端 ${hub.clientCount()} 个）`)
-    for (const bubble of splitBubbles(text, 2000)) hub.publish('agent', bubble)
+    log('info', `推送回复（${text.length} 字 → ${chatIds.length} 个对话，客户端 ${hub.clientCount()} 个）`)
+    for (const chatId of chatIds) {
+      for (const bubble of splitBubbles(text, 2000)) hub.publish('agent', bubble, { chatId })
+    }
   })
 
   // 注：`system-prompt/assemble` 瀑布是**按作用域过滤**派发的，根作用域监听收不到
@@ -1174,9 +1333,13 @@ export function apply(ctx) {
       // 已释放
     }
     disposeSplitSection()
-    clearInboundTimer()
-    if (inbound.items.length > 0) log('info', `卸载时丢弃 ${inbound.items.length} 条未投递消息（聚合缓冲不落盘）`)
-    inbound.items = []
+    for (const state of inboundByChat.values()) clearInboundTimer(state)
+    let pending = 0
+    for (const state of inboundByChat.values()) {
+      pending += state.items.length
+      state.items = []
+    }
+    if (pending > 0) log('info', `卸载时丢弃 ${pending} 条未投递消息（聚合缓冲不落盘）`)
     stopServer()
     log('info', '已卸载，服务已停止')
   })

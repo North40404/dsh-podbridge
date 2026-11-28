@@ -53,6 +53,11 @@ window.__ModuleLoader__.load({
       deviceMain: { flex: 1, minWidth: 0 },
       deviceName: { fontSize: '13px', fontWeight: 600 },
       deviceId: { fontWeight: 400, color: 'var(--dsw-alias-text-secondary, #6b7280)' },
+      bindRow: { display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 0', borderBottom: '1px solid var(--dsw-alias-border, #e5e7eb)', flexWrap: 'wrap' },
+      bindSelect: { flex: '1 1 220px', minWidth: '180px', padding: '6px 8px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border, #d1d5db)' },
+      bindInput: { width: '130px', padding: '6px 8px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border, #d1d5db)' },
+      bindLabel: { width: '110px', padding: '6px 8px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border, #d1d5db)' },
+      badge: { fontSize: '11px', padding: '1px 6px', borderRadius: '10px', border: '1px solid var(--dsw-alias-border, #d1d5db)' },
     }
 
     /**
@@ -144,14 +149,46 @@ window.__ModuleLoader__.load({
         async (event) => {
           event.preventDefault()
           if (busy || !config) return
+
+          // ① 先做本地校验（**在 setBusy 之前**：早退不能让按钮卡在「保存中…」）
+          const allRows = Array.isArray(config?.bindings) ? config.bindings : []
+          const rowsToSave = []
+          const seenChatIds = new Set()
+          for (const [index, row] of allRows.entries()) {
+            const chatId = String(row.chatId ?? '').trim()
+            const sessionId = String(row.sessionId ?? '').trim()
+            const label = String(row.label ?? '').trim()
+            // 完全空的行直接跳过（用户点了「添加配对」又没填）
+            if (chatId === '' && sessionId === '') continue
+            if (chatId === '' || sessionId === '') {
+              setErrors({ bindings: `第 ${index + 1} 条配对没填全（会话和 chatId 都要填）` })
+              setBusy(false)
+              return
+            }
+            if (seenChatIds.has(chatId)) {
+              setErrors({ bindings: `chatId「${chatId}」出现了两次：一个 chatId 只能指向一个会话，多台设备请填各自的 chatId` })
+              setBusy(false)
+              return
+            }
+            if (chatId !== 'private' && !/^\d{8}$/.test(chatId)) {
+              setErrors({ bindings: `第 ${index + 1} 条的 chatId「${chatId}」不是 8 位数字` })
+              setBusy(false)
+              return
+            }
+            seenChatIds.add(chatId)
+            rowsToSave.push({ chatId, sessionId, label })
+          }
+
+          // ② 校验通过才开始保存
           setBusy(true)
           setErrors({})
           setStatus('')
+          const payload = { ...config, bindings: rowsToSave }
           try {
             const res = await fetch(CONFIG_PATH, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify(config),
+              body: JSON.stringify(payload),
             })
             const body = await res.json().catch(() => null)
             if (!res.ok || !body?.ok) {
@@ -168,6 +205,68 @@ window.__ModuleLoader__.load({
           }
         },
         [busy, config],
+      )
+
+      // ── 配对表（bindings）──────────────────────────────────────────
+      const bindingRows = Array.isArray(config?.bindings) ? config.bindings : []
+      const chatIdCounts = new Map()
+      const sessionCounts = new Map()
+      for (const row of bindingRows) {
+        if (row.chatId) chatIdCounts.set(row.chatId, (chatIdCounts.get(row.chatId) ?? 0) + 1)
+        if (row.sessionId) sessionCounts.set(row.sessionId, (sessionCounts.get(row.sessionId) ?? 0) + 1)
+      }
+      const duplicateChatIds = new Set(
+        [...chatIdCounts.entries()].filter(([, count]) => count > 1).map(([chatId]) => chatId),
+      )
+      /** index -> 是否是同会话的第 2+ 行（多设备提示用） */
+      const sameSessionSecond = {}
+      {
+        const seen = new Set()
+        bindingRows.forEach((row, index) => {
+          if (!row.sessionId) return
+          if (seen.has(row.sessionId)) sameSessionSecond[index] = true
+          else seen.add(row.sessionId)
+        })
+      }
+      const boundMissing = bindingRows.length === 0
+
+      /** chatId 只收数字，最多 8 位（旧迁移行 private 走只读展示，不经过这里） */
+      function sanitizeChatId(value) {
+        return String(value ?? '').replace(/\D/g, '').slice(0, 8)
+      }
+
+      /** 整理草稿行：只做 trim，**不过滤空行**（否则刚点「添加一行」就被丢掉） */
+      function normalizeRows(rows) {
+        return rows.map((row) => ({
+          chatId: String(row.chatId ?? '').trim(),
+          sessionId: String(row.sessionId ?? '').trim(),
+          label: String(row.label ?? '').trim(),
+        }))
+      }
+
+      const setBindings = React.useCallback((rows) => {
+        setConfig((prev) => ({ ...prev, bindings: normalizeRows(rows) }))
+      }, [])
+
+      const addBinding = React.useCallback(() => {
+        const rows = Array.isArray(config?.bindings) ? config.bindings : []
+        setBindings([...rows, { chatId: '', sessionId: '', label: '' }])
+      }, [config, setBindings])
+
+      const removeBinding = React.useCallback(
+        (index) => {
+          const rows = Array.isArray(config?.bindings) ? config.bindings : []
+          setBindings(rows.filter((_, i) => i !== index))
+        },
+        [config, setBindings],
+      )
+
+      const updateBinding = React.useCallback(
+        (index, patch) => {
+          const rows = Array.isArray(config?.bindings) ? config.bindings : []
+          setBindings(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)))
+        },
+        [config, setBindings],
       )
 
       const makeCode = React.useCallback(async () => {
@@ -238,7 +337,7 @@ window.__ModuleLoader__.load({
             : h('div', { style: styles.hint }, '读取配置中…'))
       }
 
-      const boundMissing = !config.sessionId
+      // boundMissing 现在按「配对表是否为空」判断（见上方 bindingRows）
 
       return h(
         'form',
@@ -263,22 +362,76 @@ window.__ModuleLoader__.load({
           ' 勾选/取消后需要点下方「保存配置」才生效——保存即生效，不需要重载插件。'),
 
         h('div', { style: styles.row },
-          h('label', { style: styles.label }, '绑定的 DSH 会话（必填）'),
-          h('select', {
-            style: { ...styles.shortInput, width: '420px' },
-            value: config.sessionId ?? '',
-            disabled: busy,
-            onChange: (event) => setField('sessionId', event.target.value),
-          },
-            h('option', { value: '' }, '— 未绑定 —'),
-            ...sessions.map((item) =>
-              h('option', { key: item.sessionId, value: item.sessionId },
-                `${item.title || '未命名会话'} · ${String(item.sessionId).slice(0, 6)}${item.running ? ' · 运行中' : ''}`),
-            ),
+          h('label', { style: styles.label }, '会话 ↔ chatId 配对'),
+          h('div', { style: styles.hint },
+            '手机 App 在联系人资料页能看到 chatId（8 位数字），填到对应会话这一行。',
+            ' 一个 chatId 只能指向一个会话；同一个会话可以填多个 chatId（多台设备）。'),
+
+          // 迁移提示：还没有配对、但旧配置里有 sessionId
+          bindingRows.length === 0 && (config?.sessionId ?? '') !== ''
+            ? h('div', { style: styles.hint }, '当前沿用旧的单会话绑定；在上面添加配对后，以配对表为准。')
+            : null,
+
+          bindingRows.length === 0
+            ? h('div', { style: styles.hint }, '还没有配对。点下面的「添加配对」开始。')
+            : h('div', { style: styles.deviceList },
+                ...bindingRows.map((row, index) => {
+                  const dup = duplicateChatIds.has(row.chatId) && row.chatId !== ''
+                  return h('div', { key: `bind-${index}`, style: styles.bindRow },
+                    h('select', {
+                      style: styles.bindSelect,
+                      value: row.sessionId,
+                      disabled: busy,
+                      onChange: (event) => updateBinding(index, { sessionId: event.target.value }),
+                    },
+                      h('option', { value: '' }, '— 选择会话 —'),
+                      ...sessions.map((item) =>
+                        h('option', { key: item.sessionId, value: item.sessionId },
+                          `${item.title || '未命名会话'} · ${String(item.sessionId).slice(0, 6)}${item.running ? ' · 运行中' : ''}`),
+                      ),
+                    ),
+                    row.chatId === 'private'
+                      ? h('span', { style: { ...styles.bindInput, border: 'none', color: 'var(--dsw-alias-text-secondary, #6b7280)' } }, 'private')
+                      : h('input', {
+                          style: styles.bindInput,
+                          value: row.chatId,
+                          disabled: busy,
+                          placeholder: '8 位数字',
+                          inputMode: 'numeric',
+                          onChange: (event) => updateBinding(index, { chatId: sanitizeChatId(event.target.value) }),
+                        }),
+                    h('input', {
+                      style: styles.bindLabel,
+                      value: row.label ?? '',
+                      disabled: busy,
+                      placeholder: '备注（可选）',
+                      onChange: (event) => updateBinding(index, { label: event.target.value }),
+                    }),
+                    row.chatId === 'private' ? h('span', { style: styles.badge }, '主对话') : null,
+                    sameSessionSecond[index] ? h('span', { style: styles.badge }, '同会话·多设备') : null,
+                    dup ? h('span', { style: styles.error }, 'chatId 重复') : null,
+                    h('button', {
+                      type: 'button',
+                      style: styles.button,
+                      disabled: busy,
+                      onClick: () => removeBinding(index),
+                    }, '×'),
+                  )
+                }),
+              ),
+
+          h('div', { style: styles.actions },
+            h('button', {
+              type: 'button',
+              style: styles.button,
+              disabled: busy,
+              onClick: addBinding,
+            }, '添加配对'),
           ),
           h('div', { style: styles.hint },
-            '只列出未归档的会话。切换绑定前请先关闭总开关，并确认没有正在进行的回合。'),
-          boundMissing ? h('div', { style: styles.error }, '未绑定会话时，App 发来的消息无法投递。') : null,
+            '标着「主对话」的那行是旧客户端和发文件端点的默认目标，建议保留（chatId 填 private）。',
+            bindingRows.length > 0 ? ` 当前 ${bindingRows.length} 条配对。` : ''),
+          boundMissing ? h('div', { style: styles.error }, '没有任何配对时，App 发来的消息无法投递。') : null,
         ),
 
         h('div', { style: styles.row },
@@ -463,6 +616,7 @@ window.__ModuleLoader__.load({
         ),
         h('div', { style: styles.hint },
           '「填入默认值」会**同时把注入的提示词恢复为默认**；只想重置提示词的话，用上面那个「恢复默认提示词」。'),
+        errors.bindings ? h('div', { style: styles.error }, String(errors.bindings)) : null,
         errors._ ? h('div', { style: styles.error }, String(errors._)) : null,
 
         h('div', { style: styles.row },

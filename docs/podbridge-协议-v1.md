@@ -1,5 +1,9 @@
 # Pod 桥接协议 v1
 
+> **v2（多 agent，2026-11-29）**：`chatId` 改由**客户端生成**、由人在桥接设置页配对；
+> `/send` 必须带 `chatId`；`welcome` 增加 `chats`；`since` 支持按对话映射。
+> 变更集中在第四节、第五节、第六节、第七节、第十节。
+
 | 项 | 值 |
 | --- | --- |
 | 版本 | v1（2026-11-19） |
@@ -123,21 +127,28 @@ Content-Type: application/json
 ---
 ## 四、握手
 
-SSE 建连即完成握手：`GET /events?since=<seq>&token=<token>`。
+SSE 建连即完成握手：`GET /events?since=<游标>&token=<token>`。
 
-成功时服务端先发一个 `welcome` 事件，再按顺序补发 `since` 之后的消息：
+`since` 有两种写法（v2）：
+
+| 写法 | 含义 | 场景 |
+|---|---|---|
+| 数字 `0` / 省略 | 回放"默认对话"最近若干条 | 旧的单对话客户端 |
+| JSON 映射 `{"41549048":0}` | 按对话各自回放它们最近若干条 | **v2 客户端应使用这个** |
+
+成功时服务端先发一个 `welcome` 事件，再按顺序补发消息：
 
 ```
-event stream:
-data: {"type":"welcome","chatId":"private","lastSeq":135,"serverTime":1795000000000}
+data: {"type":"welcome","chats":[{"chatId":"41549048","lastSeq":27}],"lastSeq":27,"serverTime":1795000000000}
 data: {"type":"msg","message":{...}}
 data: {"type":"msg","message":{...}}
 : keep-alive
 ```
 
 - 鉴权失败 → `401`，不建立流
-- `since` 缺失或为 0 → 服务端回放最近若干条
-- 版本不匹配 → 服务端在 `welcome` 里带 `version`，客户端自行判断
+- `welcome.chats` 列出**服务端当前接受的所有 chatId 及各自水位**；
+  客户端用它判断"我配好对了吗"（不在这里 = 发出去会被 `3004 unknown_chat` 拒绝）
+- 没有 `chats` 字段 = 老服务端（只有默认对话），客户端应退回单对话行为
 
 ---
 
@@ -149,8 +160,8 @@ data: {"type":"msg","message":{...}}
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/send` | `{clientMsgId, text, attachments?}`；`text` ≤ 4000 字符 |
-| GET | `/history?beforeSeq=&limit=` | 分页历史（`limit` ≤ 100） |
+| POST | `/send` | `{clientMsgId, chatId, text, attachments?}`；**`chatId` 必填**；`text` ≤ 4000 字符 |
+| GET | `/history?chatId=&beforeSeq=&limit=` | 分页历史（`limit` ≤ 100；`chatId` 省略时用第一个配对） |
 | POST | `/pair` | 配对换 token |
 | POST | `/upload` | 上传文件 |
 
@@ -160,7 +171,7 @@ SSE 事件的 JSON：
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `welcome` | `chatId, lastSeq, serverTime` | 建连后第一帧 |
+| `welcome` | `chats[], lastSeq, serverTime` | 建连后第一帧；`chats` 见第四节 |
 | `msg` | `message: {seq, role, text, at, attachments?}` | **唯一的消息事件** |
 | `closed` | `reason` | 服务端主动断开（重载/吊销凭证），客户端应停止重连 |
 
@@ -172,7 +183,7 @@ SSE 事件的 JSON：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `chatId` | string | 所属会话。**v1 恒为 `"private"`**；多会话时用于区分 |
+| `chatId` | string | 所属对话。**由客户端生成**（建议 8 位数字）；服务端只负责按配对表投递，不解析、不分配 |
 | `seq` | number | **服务端分配，单调递增**（按 chatId 各自递增）。客户端不得自造 |
 | `role` | `"user"` | `"agent"` | `"system"` | `user` 是回显，`agent` 是模型回复，`system` 是服务端提示 |
 | `text` | string | 正文（纯附件消息可为空串） |
@@ -263,15 +274,14 @@ GET /files/<id>?token=<token>   ← 浏览器 <img> 带不了自定义头，必�
 ---
 ## 六、顺序与补拉
 
-> **客户端实现建议**：直接用 `since=0` 拉最近 50 条，靠去重键过滤重复。
-> 不要拿"本地水位"当 `since`——服务端重启后编号可能变化，水位一旦对不上，
-> 补拉会静默返回空，表现为"消息全收不到"。去重键建议 `seq + at + 文本前缀`，
-> 只看 `seq` 会因编号重复而误判。
+> **客户端实现建议（v2）**：连上就传 `since={"<自己的 chatId>":0}`，拉自己这个对话最近 50 条，
+> 靠去重键过滤重复。不要拿"本地水位"当 `since`——服务端重启后编号可能变化，水位一旦对不上，
+> 补拉会静默返回空。去重键建议 `chatId + seq + at + 文本前缀`，只看 `seq` 会因编号重复而误判。
 
 | 规则 | 说明 |
 |---|---|
-| `seq` 单调 | 客户端按 `seq` 排序，不依赖到达顺序 |
-| 补拉 | 重连时 `GET /events?since=<本地最大 seq>`，服务端补发其后所有消息（客户端也可传 0 拉最近若干条） |
+| `seq` 单调 | **每个 chatId 各自一条数轴**；对话内按 `seq` 排序，跨对话**没有共同序号**（按 `at` 排） |
+| 补拉 | 重连时 `GET /events?since={chatId:水位}`，服务端按对话补发其后消息；传 `0` 拉最近若干条 |
 | 缺口 | 若服务端无法补发（超出保留窗口），发一条 `role=system` 的消息说明"部分历史缺失" |
 | 保留窗口 | 服务端至少保留最近 1000 条 |
 
@@ -283,6 +293,12 @@ GET /files/<id>?token=<token>   ← 浏览器 <img> 带不了自定义头，必�
 
 ```json
 { "type": "msg", "message": { "seq": 136, "role": "system", "text": "桥接已关闭，消息未投递", "at": 1795000000000 } }
+```
+
+另外，**请求阶段**的拒绝用 HTTP 状态码，不进入消息流：
+
+```
+400 { "ok": false, "error": "unknown_chat", "hint": "对话「12345678」没有在桥接设置里登记" }
 ```
 
 | 场景 | system 文本示例 |
@@ -349,14 +365,14 @@ Pod App 的「动态」页：**v1 由用户本人写，纯本地存储，不经�
 在开放之前，动态与桥接协议**完全无关**。
 
 ---
-## 十、多会话预留（v1 不做，字段先留）
+## 十、多对话（v2 已实现）
 
-路线图上的下一步是「管理员与多个 agent 私聊」，之后是群聊。协议**不把单会话写死**：
-
-| 字段 | v1 行为 | 将来 |
-|---|---|---|
-| `message.chatId` | 恒为 `"private"` | `"private:<agentId>"` / `"group:<id>"` |
-| `send.chatId` | 可省略，默认 `"private"` | 必填 |
+| 项 | v2 行为 |
+|---|---|
+| `message.chatId` | 客户端生成（建议 8 位数字），服务端原样带回 |
+| `send.chatId` | **必填**；未登记 → `400 unknown_chat` |
+| 配对 | 桥接设置页维护"会话 ↔ chatId"表：一个 chatId 只能指向一个会话，一个会话可对应多个 chatId（多设备） |
+| 群聊 | 不在 v2 范围；但模型上"群 = 另一个 chatId"即可扩展，协议无需为它改字段 |
 | `seq` | 全局一条序列 | **按 chatId 各自递增** |
 | `since` 参数 | 单值 | 变成 `{chatId: seq}` 映射 |
 | `welcome` | 单个 `chatId` | 返回会话列表 |
