@@ -139,7 +139,7 @@ SSE 建连即完成握手：`GET /events?since=<游标>&token=<token>`。
 成功时服务端先发一个 `welcome` 事件，再按顺序补发消息：
 
 ```
-data: {"type":"welcome","chats":[{"chatId":"41549048","lastSeq":27}],"lastSeq":27,"serverTime":1795000000000}
+data: {"type":"welcome","chats":[{"chatId":"12345678","lastSeq":27}],"lastSeq":27,"serverTime":1795000000000}
 data: {"type":"msg","message":{...}}
 data: {"type":"msg","message":{...}}
 : keep-alive
