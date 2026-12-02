@@ -337,6 +337,7 @@ test('设置页：规则保存 → 例外成员/限额随请求发出；非群�
       groupId: 'g20000001',
       rules: {
         trigger: 'all',
+        allowAgentTrigger: false,
         exceptions: { mode: 'deny', members: ['10000003'] },
         limits: {
           roundBudget: 1,

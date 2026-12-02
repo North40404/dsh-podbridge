@@ -73,6 +73,13 @@ export function readGroupRulesBody(body) {
   ]
 
   const rules = { trigger, exceptions: { mode, members } }
+  // agent 互唤醒开关：只在「全员响应」下有意义，默认关闭
+  if (raw.allowAgentTrigger !== undefined) {
+    if (typeof raw.allowAgentTrigger !== 'boolean') {
+      return fail('invalid_rules', 'allowAgentTrigger 只能是 true / false')
+    }
+    rules.allowAgentTrigger = raw.allowAgentTrigger
+  }
 
   const limitsSrc =
     raw.limits !== null && typeof raw.limits === 'object' && !Array.isArray(raw.limits) ? raw.limits : null

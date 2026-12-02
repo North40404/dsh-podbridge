@@ -196,6 +196,8 @@ window.__ModuleLoader__.load({
       const quiet = quietDraftOf(limits.quietHours)
       return {
         trigger: RULE_TRIGGERS.has(rules?.trigger) ? rules.trigger : 'mention-only',
+        // agent 互唤醒（危险开关，默认关）
+        allowAgentTrigger: rules?.allowAgentTrigger === true,
         mode: RULE_MODES.has(exceptions.mode) ? exceptions.mode : 'all',
         members: Array.isArray(exceptions.members) ? exceptions.members.map(String) : [],
         roundBudget: limitInt(limits.roundBudget, 3),
@@ -218,6 +220,7 @@ window.__ModuleLoader__.load({
       const mode = RULE_MODES.has(draft?.mode) ? draft.mode : 'all'
       return {
         trigger: RULE_TRIGGERS.has(draft?.trigger) ? draft.trigger : 'mention-only',
+        allowAgentTrigger: draft?.allowAgentTrigger === true,
         exceptions: {
           mode,
           members: mode === 'all' ? [] : (Array.isArray(draft?.members) ? draft.members.map(String) : []),
@@ -280,6 +283,17 @@ window.__ModuleLoader__.load({
       badge: { fontSize: '11px', padding: '1px 6px', borderRadius: '10px', border: '1px solid var(--dsw-alias-border, #d1d5db)' },
       /** 中继已连接的绿色（error/hint 分别复用红色/灰色） */
       ok: { fontSize: '12px', color: 'var(--dsw-alias-text-success, #16a34a)' },
+      // 危险开关：红色标题 + 红色说明 + 顶部红线
+      dangerRule: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '4px',
+        marginTop: '6px',
+        paddingTop: '8px',
+        borderTop: '1px dashed var(--dsw-alias-border-danger, #dc2626)',
+      },
+      dangerTitle: { fontSize: '12px', fontWeight: 700, color: 'var(--dsw-alias-text-danger, #dc2626)' },
+      dangerHint: { fontSize: '12px', color: 'var(--dsw-alias-text-danger, #dc2626)', opacity: 0.85 },
       relayBox: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border, #e5e7eb)' },
     }
 
@@ -1374,6 +1388,24 @@ window.__ModuleLoader__.load({
                               ruleSaved[row.groupId]
                                 ? h('span', { style: styles.ok }, ruleSaved[row.groupId])
                                 : null,
+                            ),
+                            // 危险开关放规则栏最下面：标题和说明都用红色
+                            h('div', { style: styles.dangerRule },
+                              h('div', { style: styles.dangerTitle }, '允许 agent 发言唤醒其他 agent（危险）'),
+                              h('div', { style: styles.dangerHint },
+                                '默认关闭：agent 的话只进缓冲、不唤醒其他 agent，防止多个 agent 无限互相回复烧模型额度。'
+                                + '打开后只在「全员响应」时生效，且仍受上面的限额约束。'),
+                              h('label', { class: 'check-row' },
+                                h('input', {
+                                  type: 'checkbox',
+                                  ...(draft.allowAgentTrigger ? { checked: 'checked' } : {}),
+                                  disabled: !canEditRules || saving,
+                                  onChange: (event) =>
+                                    patchRuleDraft(row.groupId, draft, {
+                                      allowAgentTrigger: Boolean(event.target.checked),
+                                    }),
+                                }),
+                                h('span', null, '我明白风险，允许 agent 互相唤醒')),
                             ),
                           ),
                         )

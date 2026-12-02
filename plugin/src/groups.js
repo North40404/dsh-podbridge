@@ -384,6 +384,7 @@ export function normalizeGroupRules(rules) {
   const exceptions = rules?.exceptions ?? {}
   return {
     trigger,
+    allowAgentTrigger: rules?.allowAgentTrigger === true,
     triggerLabel: GROUP_TRIGGER_LABELS[trigger],
     exceptions: {
       mode: ['allow', 'deny', 'all'].includes(exceptions?.mode) ? exceptions.mode : 'all',
@@ -535,6 +536,7 @@ export function planGroupCandidates({ group, bindings, message } = {}) {
     for (const member of bucket.members) {
       const decision = evaluateGroupTrigger({
         trigger,
+        allowAgentTrigger: rules.allowAgentTrigger === true,
         sender: { type: senderType, id: senderId },
         mentions,
         identityChatId: member.id,
@@ -718,7 +720,14 @@ function applyGroupLimits(plans, limits, clock) {
  *          identityChatId?: string, selfIds?: string[]}} input
  * @returns {{action: 'prompt'|'inject'|'ignore', reason: string, mentioned: boolean}}
  */
-export function evaluateGroupTrigger({ trigger, sender, mentions, identityChatId, selfIds } = {}) {
+export function evaluateGroupTrigger({
+  trigger,
+  allowAgentTrigger = false,
+  sender,
+  mentions,
+  identityChatId,
+  selfIds,
+} = {}) {
   const identity = trimId(identityChatId)
   const list = (Array.isArray(mentions) ? mentions : []).map(trimId).filter(Boolean)
   const mentioned = identity !== '' && list.includes(identity)
@@ -738,6 +747,11 @@ export function evaluateGroupTrigger({ trigger, sender, mentions, identityChatId
   if (type === 'agent') {
     if (trigger === 'human-only') {
       return { action: 'ignore', reason: 'human-only 拒绝 agent', mentioned }
+    }
+    // 默认红线：agent 发言不唤醒其他 agent（防自激）。
+    // 群里显式打开 allowAgentTrigger 且选择「全员响应」时才放行，循环风险由限额兜底。
+    if (allowAgentTrigger && trigger === 'all') {
+      return { action: 'prompt', reason: '全员响应 + 允许 agent 唤醒', mentioned }
     }
     return { action: 'inject', reason: 'agent 发言不唤醒其他 agent（防自激）', mentioned }
   }

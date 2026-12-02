@@ -179,7 +179,7 @@ export function packAttachmentKind(item) {
  * 附件在包里的描述行（设计 v1 §7 的"上下文"形态）。
  *
  * ```
- * [图片] 截图.png → <文件目录>\20261201-ab12cd__截图.png
+ * [图片] 截图.png → D:\Tool\pod-files\20261201-ab12cd__截图.png
  * [文件] 报告.pdf（1.2 MB）→ D:\...\报告.pdf
  * [语音] 3s
  * [附件下载失败] 过期.png
@@ -205,10 +205,11 @@ export function describePackAttachment(item) {
   return `[文件] ${name}${size === '' ? '' : `（${size}）`}${tail}`
 }
 
-function displayName(entry) {
+function displayName(entry, isSelfOverride = null) {
   const sender = entry?.sender ?? {}
   const name = String(sender.name ?? '').trim() || String(sender.id ?? '').trim() || '未知'
-  return entry?.isSelf ? `${name}（你自己）` : name
+  const self = isSelfOverride === null ? entry?.isSelf : isSelfOverride
+  return self ? `${name}（你自己）` : name
 }
 
 /** 一条正文按单条上限截断：留开头，并在尾巴里写清省略了多少字。 */
@@ -475,16 +476,18 @@ export function renderGroupPack({
 
 /** 包里的一行：` 12  北方 @你：正文 ← 当前消息`。 */
 function renderEntryLine(entry, { identity, mentionNames, currentSeq, messageMaxChars }) {
-  const name = displayName(entry)
-  // 带上发送者 id：昵称会重名，id 才能分清"人"和"哪个 agent"（群主账号也是 id）
+  const identityId = String(identity?.chatId ?? '').trim()
   const senderId = String(entry?.sender?.id ?? '').trim()
+  // 「你自己」只看这个会话自己的 chatId：同账号的另一个 agent 是别人，不是自己
+  const selfHere = senderId !== '' && identityId !== '' && senderId === identityId
+  const name = displayName(entry, selfHere)
+  // 带上发送者 id：昵称会重名，id 才能分清"人"和"哪个 agent"（群主账号也是 id）
   // 「你自己」是后缀标记，id 要插在名字后面、标记前面
   const selfMark = '（你自己）'
   const baseName = name.endsWith(selfMark) ? name.slice(0, -selfMark.length) : name
   const who = senderId && senderId !== baseName
     ? `${baseName}（${senderId}）${name.endsWith(selfMark) ? selfMark : ''}`
     : name
-  const identityId = String(identity?.chatId ?? '').trim()
   const names = mentionNames && typeof mentionNames === 'object' ? mentionNames : {}
   const tags = []
   for (const id of normalizeMentions(entry?.mentions)) {

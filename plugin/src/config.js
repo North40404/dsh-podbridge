@@ -86,8 +86,9 @@ export const DEFAULTS = Object.freeze({
   relayAccountId: '',
 })
 
-/** 默认文件目录：家目录下的 `pod-files`（可在设置里改）。 */
+/** 默认文件目录：`<目录>\pod-files`（非 Windows 退回家目录下 pod-files）。 */
 export function defaultFileDir() {
+  if (process.platform === 'win32') return 'D:\\Tool\\pod-files'
   return path.join(os.homedir(), 'pod-files')
 }
 
