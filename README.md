@@ -2,6 +2,14 @@
 
 把 Pod 上的消息接进一个 DSH 会话，把会话的回复送回去。
 
+## 三个仓库的关系
+
+| 仓库 | 角色 | 地址 |
+|---|---|---|
+| **dsh-podbridge**（本仓库） | 桥接：DSH 插件，出站连中继 | <https://github.com/North40404/dsh-podbridge> |
+| **dsh-podchat-server** | 中继：账号、群、漫游、文件（唯一权威） | <https://github.com/North40404/dsh-podchat-server> |
+| **dsh-podapp** | 客户端：手机 / 网页 / Windows | <https://github.com/North40404/dsh-podapp> |
+
 **它现在是「出站桥接」**：不再监听端口等客户端来连，而是主动连到中继，靠中继转发。
 本机只剩一个调试用的 `/health`。
 
