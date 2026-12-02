@@ -24,10 +24,16 @@ export const DEFAULTS = Object.freeze({
   /** 旧版单会话绑定；V2 起只作迁移来源，实际投递以 bindings 为准 */
   sessionId: '',
   /**
-   * 会话 ↔ chatId 配对表（V2）。
+   * 会话 ↔ chatId 配对表（V2）——**唯一的身份字典**，私聊和群聊共用。
    *
-   * chatId 由**客户端生成**（8 位数字，像 QQ 号），桥接只负责"这个 chatId 投给哪个会话"。
-   * 同一 chatId 不能出现两行（否则投递不知给谁）；同一 sessionId 允许多行（多设备）。
+   * chatId 由**中继发号**（v2 起；8 位数字，像 QQ 号），桥接只负责"这个 chatId 投给哪个会话"。
+   * 同一 chatId 不能出现两行（否则投递不知给谁）。
+   * 业务规则是「一个会话只接一个号」，由绑定操作（src/relay-bind.js）强制；
+   * 这里只校验形状——旧文件里可能残留同会话多行，读的时候不该整份回落默认。
+   *
+   * 群聊不另存映射：群是**成员 chatId 的集合**，成员就在这张表里查。
+   *   · 入站：群成员 ∩ 这张表 → 候选会话；
+   *   · 出站：sessionId 反查 chatId → 它就是群里的发送身份。
    */
   bindings: [],
   listenPort: 8787,
@@ -36,6 +42,16 @@ export const DEFAULTS = Object.freeze({
   silenceSec: 6,
   maxWindowSec: 15,
   maxMsgs: 10,
+  /**
+   * 群消息的安静窗口（毫秒）。
+   *
+   * 群消息不再逐条注入：一条消息到达、且它能唤醒某个会话时，先等这么久；
+   * 期间再有"能唤醒"的消息就顺延（有人在继续说就等他说完），窗口结束才把
+   * 这段时间的群消息**组一个包**投一次。0 = 立即组包。
+   *
+   * 中继不需要知道它：组包完全是桥接侧的事（中继只负责存/推消息）。
+   */
+  groupBatchQuietMs: 4000,
   splitPrompt: DEFAULT_SPLIT_PROMPT,
   // ── 文件 ──
   /** 文件存放根目录；留空用默认值（见 filesDir） */
@@ -54,11 +70,24 @@ export const DEFAULTS = Object.freeze({
    * "能把白名单内文件推到手机"的入口，所以默认不留。
    */
   sendFileEndpoint: false,
+  // ── 中继（V3）──
+  /** 中继地址；空 = 不连中继，只用调试直连 */
+  relayUrl: '',
+  /** 桥接 token（role=bridge），由 `POST /bridge/register` 签发 */
+  relayToken: '',
+  /**
+   * 中继分配的 serverId。
+   *
+   * **v2 起是遗留字段**：中继不再发号，桥接也不再读写（读旧文件时仍接受，但不再落盘）。
+   * 保留键是为了旧 settings.json 仍能通过校验，不至于整份配置回落默认。
+   */
+  relayServerId: '',
+  /** 归属账号 id（中继侧） */
+  relayAccountId: '',
 })
 
-/** 默认文件目录：`<目录>\pod-files`（非 Windows 退回家目录下 pod-files）。 */
+/** 默认文件目录：家目录下的 `pod-files`（可在设置里改）。 */
 export function defaultFileDir() {
-  if (process.platform === 'win32') return 'D:\\Tool\\pod-files'
   return path.join(os.homedir(), 'pod-files')
 }
 
@@ -87,9 +116,20 @@ const RANGES = {
   maxWindowSec: [0, 300],
   maxMsgs: [1, 100],
   maxFileMB: [1, 1024],
+  /** 群里"还有人在说就再等等"的窗口；0 = 立即组包，上限 60 秒 */
+  groupBatchQuietMs: [0, 60_000],
 }
 
 const KNOWN = new Set(Object.keys(DEFAULTS))
+
+/**
+ * 已删除的旧配置键：群 ↔ 会话接入表。
+ *
+ * V2 重构后群不再是"需要单独绑会话的房间"，而是成员 chatId 的集合，
+ * 会话映射一律走 `bindings`。旧 settings.json / 旧面板仍可能带着这个键：
+ * 读的时候**忽略**（不报"未知配置项"，更不整份回落默认），写的时候丢弃。
+ */
+const LEGACY_GROUP_BINDINGS = 'groupBindings'
 
 /**
  * 校验并归一化一次配置补丁。
@@ -100,6 +140,8 @@ export function validatePatch(patch) {
   const errors = {}
   const value = {}
   for (const [key, raw] of Object.entries(patch ?? {})) {
+    // 旧版的群接入表：已删除的模型产物，读到就丢（见 LEGACY_GROUP_BINDINGS）
+    if (key === LEGACY_GROUP_BINDINGS) continue
     if (!KNOWN.has(key)) {
       errors[key] = '未知配置项'
       continue
@@ -176,8 +218,30 @@ export function validatePatch(patch) {
       else value[key] = raw
       continue
     }
+    if (key === 'relayUrl') {
+      if (typeof raw !== 'string') errors[key] = '必须是字符串'
+      else {
+        const url = raw.trim()
+        if (url !== '' && !/^https?:\/\/\S+$/i.test(url)) errors[key] = '必须是 http:// 或 https:// 地址（留空表示不连中继）'
+        else if (url.length > 500) errors[key] = '地址过长'
+        else value[key] = url.replace(/\/+$/, '')
+      }
+      continue
+    }
+    if (key === 'relayToken' || key === 'relayServerId' || key === 'relayAccountId') {
+      if (typeof raw !== 'string') errors[key] = '必须是字符串'
+      else if (raw.trim().length > 500) errors[key] = '过长'
+      else value[key] = raw.trim()
+      continue
+    }
+    // 兜底：没有专门分支的字段必须有数值范围，否则报错而不是崩
+    const range = RANGES[key]
+    if (!range) {
+      errors[key] = '这个配置项缺少校验规则（插件内部错误）'
+      continue
+    }
     const num = Number(raw)
-    const [min, max] = RANGES[key]
+    const [min, max] = range
     if (!Number.isInteger(num)) {
       errors[key] = '必须是整数'
     } else if (num < min || num > max) {
@@ -215,11 +279,20 @@ export function loadSettings(file, log = () => {}) {
   return { ...DEFAULTS, ...checked.value }
 }
 
-/** 原子写：先写临时文件再 rename，避免半截文件。 */
+/**
+ * 原子写：先写临时文件再 rename，避免半截文件。
+ *
+ * 写入前丢掉两个遗留键：
+ *   · `relayServerId`：中继 v2 不再发号，桥接保存配置时不该把旧值抄回磁盘；
+ *   · `groupBindings`：群聊模型重构后已删除（群 = 成员 chatId 的集合），
+ *     旧值必须在这里彻底消失，否则每次启动都要再过滤一遍。
+ * 读旧文件仍兼容（见 DEFAULTS 与 LEGACY_GROUP_BINDINGS 的说明）。
+ */
 export function saveSettings(file, settings) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
+  const { relayServerId: _legacyIgnored, [LEGACY_GROUP_BINDINGS]: _legacyGroupsIgnored, ...persisted } = settings ?? {}
   const tmp = `${file}.tmp`
-  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2), 'utf8')
+  fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2), 'utf8')
   fs.renameSync(tmp, file)
 }
 
@@ -227,7 +300,8 @@ export function saveSettings(file, settings) {
  * 生效的配对表 = 设置里那一张表。
  *
  * V2 之后不存在"隐式配对"：chatId 由客户端生成、由人抄进设置页，
- * 桥接不替任何人猜"该投给哪个会话"。
+ * 桥接不替任何人猜"该投给哪个会话"。私聊与群聊都只认这一张表
+ * （群成员就是这张表里的 chatId，见 src/groups.js）。
  */
 export function effectiveBindings(settings) {
   return Array.isArray(settings?.bindings) ? settings.bindings : []

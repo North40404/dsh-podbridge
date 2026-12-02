@@ -30,7 +30,7 @@ test('V2 · bindings 缺字段/chatId 重复都被拒', () => {
   assert.match(dup.errors.bindings, /出现了两次/)
 })
 
-test('V2 · 同一会话允许多个 chatId（多设备）', () => {
+test('V2 · 配置文件层仍接受同会话多行（旧数据兼容；绑定操作层会拒）', () => {
   const checked = validatePatch({
     bindings: [
       { chatId: '10000001', sessionId: 's1', label: '手机A' },
@@ -125,4 +125,36 @@ test('V2 · 历史按对话隔离', () => {
   hub.publish('user', 'b1', { chatId: 'B' })
   assert.deepEqual(hub.history({ chatId: 'A' }).map((m) => m.text), ['a1'])
   assert.deepEqual(hub.history({ chatId: 'B' }).map((m) => m.text), ['b1'])
+})
+
+// ── 中继配置（V3）──────────────────────────────────────────────────────
+test('V3 · 中继字段默认空（不连中继）', () => {
+  assert.equal(DEFAULTS.relayUrl, '')
+  assert.equal(DEFAULTS.relayToken, '')
+  assert.equal(DEFAULTS.relayServerId, '')
+  assert.equal(DEFAULTS.relayAccountId, '')
+})
+
+test('V3 · relayUrl 去尾斜杠，可留空', () => {
+  const ok = validatePatch({ relayUrl: 'http://127.0.0.1:8800/' })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.value.relayUrl, 'http://127.0.0.1:8800')
+
+  const empty = validatePatch({ relayUrl: '' })
+  assert.equal(empty.ok, true)
+  assert.equal(empty.value.relayUrl, '')
+})
+
+test('V3 · 非法 relayUrl 被拒', () => {
+  assert.equal(validatePatch({ relayUrl: 'example.com' }).ok, false)
+  assert.equal(validatePatch({ relayUrl: 'ws://x' }).ok, false)
+  assert.equal(validatePatch({ relayUrl: 'ftp://x' }).ok, false)
+})
+
+test('V3 · relayToken / serverId / accountId 归一化', () => {
+  const ok = validatePatch({ relayToken: '  abc  ', relayServerId: ' s1 ', relayAccountId: ' u1 ' })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.value.relayToken, 'abc')
+  assert.equal(ok.value.relayServerId, 's1')
+  assert.equal(ok.value.relayAccountId, 'u1')
 })

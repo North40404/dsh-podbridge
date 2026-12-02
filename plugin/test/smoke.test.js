@@ -5,9 +5,9 @@ import path from 'node:path'
 import test from 'node:test'
 
 import { DEFAULTS, loadSettings, saveSettings, validatePatch } from '../src/config.js'
-import { createAuth } from '../src/auth.js'
 import { createHub } from '../src/hub.js'
 import { extractText, renderBatch, renderInbound, splitBubbles } from '../src/envelope.js'
+import { bindContact, mergeContactRows, sessionConflict } from '../src/relay-bind.js'
 
 function tmpDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'podbridge-'))
@@ -56,46 +56,6 @@ test('配置：存档再读出保持一致', (t) => {
   const loaded = loadSettings(file)
   assert.equal(loaded.enabled, true)
   assert.equal(loaded.sessionId, 's1')
-})
-
-test('配对：码用一次即失效', (t) => {
-  const dir = tmpDir(t)
-  const clock = clockAt(1_000_000)
-  const auth = createAuth({ file: path.join(dir, 'clients.json'), clock })
-  const issued = auth.issueCode()
-  assert.match(issued.code, /^\d{6}$/)
-
-  const first = auth.redeem(issued.code, 'phone')
-  assert.equal(first.ok, true)
-  assert.equal(auth.verify(first.token), true)
-
-  const second = auth.redeem(issued.code, 'phone')
-  assert.equal(second.ok, false)
-  assert.equal(second.error, 'code_used')
-})
-
-test('配对：过期码被拒', (t) => {
-  const dir = tmpDir(t)
-  const clock = clockAt(1_000_000)
-  const auth = createAuth({ file: path.join(dir, 'clients.json'), clock })
-  const issued = auth.issueCode()
-  clock.set(issued.expiresAt + 1)
-  const result = auth.redeem(issued.code, 'phone')
-  assert.equal(result.ok, false)
-  assert.equal(result.error, 'code_expired')
-})
-
-test('配对：错误码被拒；吊销后 token 失效', (t) => {
-  const dir = tmpDir(t)
-  const clock = clockAt(1_000_000)
-  const auth = createAuth({ file: path.join(dir, 'clients.json'), clock })
-  const issued = auth.issueCode()
-  assert.equal(auth.redeem('000000' === issued.code ? '111111' : '000000', 'x').ok, false)
-  const ok = auth.redeem(issued.code, 'x')
-  assert.equal(ok.ok, true)
-  auth.revokeAll()
-  assert.equal(auth.verify(ok.token), false)
-  assert.equal(auth.count(), 0)
 })
 
 test('中枢：seq 单调递增且可补拉', () => {
@@ -170,4 +130,89 @@ test('分段：超长段落按长度兜底', () => {
 
 test('分段：空文本返回空数组', () => {
   assert.deepEqual(splitBubbles('   '), [])
+})
+
+// ── 中继接入（v2：中继不存会话）──────────────────────────────────────────
+
+test('中继同步：attached 来自中继，sessionId 只来自本地绑定表', () => {
+  const rows = mergeContactRows({
+    contacts: [
+      { chatId: '10000003', label: '手机', attached: true, sessionId: '中继不该带的会话' },
+      { chatId: '10000004', label: null, attached: false },
+    ],
+    bindings: [
+      { chatId: '10000003', sessionId: 'sess-a', label: '旧备注' },
+      // 本地有、中继没有的行不出现（中继才是联系人权威）
+      { chatId: '51352091', sessionId: 'sess-legacy', label: '' },
+    ],
+  })
+  assert.equal(rows.length, 2)
+  assert.deepEqual(rows[0], { chatId: '10000003', sessionId: 'sess-a', label: '手机', attached: true })
+  // 中继联系人里就算残留 sessionId 也不读——未接入就是空
+  assert.deepEqual(rows[1], { chatId: '10000004', sessionId: '', label: '', attached: false })
+})
+
+test('中继绑定：同一会话绑第二个 chatId 直接被拒（不调用中继）', async () => {
+  let called = false
+  await assert.rejects(
+    bindContact({
+      baseUrl: 'http://relay.invalid:8800',
+      token: 't',
+      accountId: 'u1',
+      chatId: '10000004',
+      sessionId: 's1',
+      bindings: [{ chatId: '10000003', sessionId: 's1', label: '' }],
+      fetchImpl: async () => {
+        called = true
+        throw new Error('不应该走到中继')
+      },
+    }),
+    (error) => error.code === 'session_taken' && /已绑定 10000003/.test(error.message),
+  )
+  assert.equal(called, false)
+  // 同一个 chatId 重绑同一个会话是幂等的，不算冲突；换会话也不算
+  assert.equal(sessionConflict([{ chatId: '10000003', sessionId: 's1' }], '10000003', 's1'), null)
+  assert.equal(sessionConflict([{ chatId: '10000003', sessionId: 's1' }], '10000003', 's2'), null)
+})
+
+test('中继绑定：/bind 请求体不含 sessionId（只发可选 label）', async () => {
+  const calls = []
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options })
+    return { ok: true, status: 200, json: async () => ({ ok: true, chatId: '10000042', attached: true }) }
+  }
+  const base = {
+    baseUrl: 'http://127.0.0.1:8800/',
+    token: 'bridge-token',
+    accountId: 'u1',
+    chatId: '10000042',
+    sessionId: 'sess-local-only',
+    bindings: [],
+    fetchImpl,
+  }
+
+  await bindContact(base)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'http://127.0.0.1:8800/accounts/u1/contacts/10000042/bind')
+  assert.equal(calls[0].options.method, 'POST')
+  assert.equal(calls[0].options.headers.Authorization, 'Bearer bridge-token')
+  const body = JSON.parse(calls[0].options.body)
+  assert.equal('sessionId' in body, false)
+  assert.deepEqual(body, {})
+
+  await bindContact({ ...base, label: '记忆库' })
+  assert.deepEqual(JSON.parse(calls[1].options.body), { label: '记忆库' })
+  assert.equal('sessionId' in JSON.parse(calls[1].options.body), false)
+})
+
+test('中继配置：legacy relayServerId 不再落盘，旧文件仍能读', (t) => {
+  const dir = tmpDir(t)
+  const file = path.join(dir, 'settings.json')
+  saveSettings(file, { ...DEFAULTS, relayServerId: 's9' })
+  assert.equal(fs.readFileSync(file, 'utf8').includes('relayServerId'), false)
+  assert.equal(loadSettings(file).relayServerId, '')
+
+  // 旧版本留下的文件里还有这个键：能通过校验、能读，但桥接不再用它
+  fs.writeFileSync(file, JSON.stringify({ ...DEFAULTS, relayServerId: 's1' }))
+  assert.equal(loadSettings(file).relayServerId, 's1')
 })
