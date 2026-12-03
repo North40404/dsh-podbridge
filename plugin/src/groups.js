@@ -35,6 +35,8 @@ export const GROUP_TRIGGER_LABELS = Object.freeze({
 
 /** 可识别的触发策略。 */
 const TRIGGERS = new Set(Object.keys(GROUP_TRIGGER_LABELS))
+/** agent 互相唤醒：off=完全关闭，mention=只被 @ 时，any=任意消息 */
+export const AGENT_WAKE_MODES = new Set(['off', 'mention', 'any'])
 
 /**
  * 群规则限额的默认值（中继只存不执行，"缺省"的语义由桥接给）。
@@ -382,9 +384,16 @@ export function quietHoursActive(quietHours, nowMs = Date.now()) {
 export function normalizeGroupRules(rules) {
   const trigger = TRIGGERS.has(rules?.trigger) ? rules.trigger : 'mention-only'
   const exceptions = rules?.exceptions ?? {}
+  const agentWakeMode =
+    AGENT_WAKE_MODES.has(rules?.agentWakeMode)
+      ? rules.agentWakeMode
+      : rules?.allowAgentTrigger === true
+        ? 'any'
+        : 'off'
   return {
     trigger,
-    allowAgentTrigger: rules?.allowAgentTrigger === true,
+    allowAgentTrigger: agentWakeMode !== 'off',
+    agentWakeMode,
     triggerLabel: GROUP_TRIGGER_LABELS[trigger],
     exceptions: {
       mode: ['allow', 'deny', 'all'].includes(exceptions?.mode) ? exceptions.mode : 'all',
@@ -537,6 +546,7 @@ export function planGroupCandidates({ group, bindings, message } = {}) {
       const decision = evaluateGroupTrigger({
         trigger,
         allowAgentTrigger: rules.allowAgentTrigger === true,
+        agentWakeMode: rules.agentWakeMode,
         sender: { type: senderType, id: senderId },
         mentions,
         identityChatId: member.id,
@@ -723,6 +733,7 @@ function applyGroupLimits(plans, limits, clock) {
 export function evaluateGroupTrigger({
   trigger,
   allowAgentTrigger = false,
+  agentWakeMode = '',
   sender,
   mentions,
   identityChatId,
@@ -748,12 +759,21 @@ export function evaluateGroupTrigger({
     if (trigger === 'human-only') {
       return { action: 'ignore', reason: 'human-only 拒绝 agent', mentioned }
     }
-    // 默认红线：agent 发言不唤醒其他 agent（防自激）。
-    // 群里显式打开 allowAgentTrigger 且选择「全员响应」时才放行，循环风险由限额兜底。
-    if (allowAgentTrigger && trigger === 'all') {
-      return { action: 'prompt', reason: '全员响应 + 允许 agent 唤醒', mentioned }
+    // agent 互唤醒由独立开关控制（off / mention / any），默认 off（防自激）。
+    const mode = AGENT_WAKE_MODES.has(agentWakeMode)
+      ? agentWakeMode
+      : allowAgentTrigger
+        ? 'any'
+        : 'off'
+    if (mode === 'off') {
+      return { action: 'inject', reason: 'agent 发言不唤醒其他 agent（开关关闭）', mentioned }
     }
-    return { action: 'inject', reason: 'agent 发言不唤醒其他 agent（防自激）', mentioned }
+    if (mode === 'mention') {
+      return mentioned
+        ? { action: 'prompt', reason: 'agent 点名唤醒', mentioned }
+        : { action: 'inject', reason: 'agent 发言未点名（仅 @ 唤醒）', mentioned }
+    }
+    return { action: 'prompt', reason: 'agent 任意消息唤醒', mentioned }
   }
 
   switch (trigger) {

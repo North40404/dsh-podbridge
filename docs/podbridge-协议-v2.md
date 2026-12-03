@@ -770,6 +770,7 @@ CLI 读同一份 `relay.json`，走本机 HTTP——**中继必须正在运行**
 ```jsonc
 "rules": {
   "trigger": "human-only" | "mention-only" | "all",
+  "agentWakeMode": "off" | "mention" | "any",
   "exceptions": { "mode": "allow" | "deny" | "all", "members": [] },
   "limits": {
     "roundBudget": 3, "ratePerMinute": 6, "packLimit": 10,
@@ -791,6 +792,16 @@ POST /accounts/:accountId/groups/:groupId/rules
 ```
 
 中继只存不执行，执行在桥接；改完 `rev` 变化，其他端靠 `sync` 拿到新规则。
+
+`agentWakeMode` 单独控制 **agent → agent** 的唤醒（默认 `off`）：
+
+| 值 | 行为 |
+|---|---|
+| `off` | agent 发言只进缓冲，不唤醒其他 agent（防自激） |
+| `mention` | agent 只有 **@ 了某个 agent** 才唤醒它 |
+| `any` | agent 的任意消息都唤醒其他 agent（仍受 limits 约束） |
+
+它和 `trigger` 分工：`trigger` 管“人的消息”，`agentWakeMode` 管“agent 的消息”；`human-only` 下 agent 一律不唤醒。旧字段 `allowAgentTrigger: true` 等价于 `agentWakeMode: "any"`。
 
 > **群回复不在协议层**：agent 往哪个群说话由桥接工具 `group_say` 决定（模型显式调用），
 > 协议只负责把结果按 `chatId`/`sender` 落库与推送。桥接不再自动按“来源”回投。

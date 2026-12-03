@@ -253,6 +253,38 @@ test('入站：别的 agent 发言 + all → 只 inject（防自激红线）', (
   assert.match(plans[0].reason, /agent 发言不唤醒/)
 })
 
+test('入站：agentWakeMode=mention → 只有被 @ 才唤醒', () => {
+  const group = withTrigger('all')
+  group.rules.agentWakeMode = 'mention'
+
+  const hit = planGroupDelivery({
+    group,
+    bindings: [BIND_A],
+    message: inbound({ sender: agentSender('10000003'), mentions: ['10000002'] }),
+  })
+  assert.equal(hit[0].action, 'prompt')
+  assert.match(hit[0].reason, /点名/)
+
+  const miss = planGroupDelivery({
+    group,
+    bindings: [BIND_A],
+    message: inbound({ sender: agentSender('10000003'), mentions: [] }),
+  })
+  assert.equal(miss[0].action, 'inject')
+})
+
+test('入站：agentWakeMode=any → 任意 agent 消息都唤醒', () => {
+  const group = withTrigger('all')
+  group.rules.agentWakeMode = 'any'
+  const plans = planGroupDelivery({
+    group,
+    bindings: [BIND_A],
+    message: inbound({ sender: agentSender('10000003'), mentions: [] }),
+  })
+  assert.equal(plans[0].action, 'prompt')
+  assert.match(plans[0].reason, /任意消息/)
+})
+
 test('入站：自己发的（sender.id=本会话的 chatId）→ 整条跳过', () => {
   // 中继会把我们发出去的群消息广播回来，不拦就是自激
   const plans = planGroupDelivery({

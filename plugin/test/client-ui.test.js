@@ -338,6 +338,7 @@ test('设置页：规则保存 → 例外成员/限额随请求发出；非群�
       rules: {
         trigger: 'all',
         allowAgentTrigger: false,
+        agentWakeMode: 'off',
         exceptions: { mode: 'deny', members: ['10000003'] },
         limits: {
           roundBudget: 1,

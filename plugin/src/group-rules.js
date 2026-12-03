@@ -73,12 +73,19 @@ export function readGroupRulesBody(body) {
   ]
 
   const rules = { trigger, exceptions: { mode, members } }
-  // agent 互唤醒开关：只在「全员响应」下有意义，默认关闭
-  if (raw.allowAgentTrigger !== undefined) {
+  // agent 互唤醒：off / mention（只 @）/ any（任意消息）
+  if (raw.agentWakeMode !== undefined) {
+    if (!['off', 'mention', 'any'].includes(raw.agentWakeMode)) {
+      return fail('invalid_rules', 'agentWakeMode 只能是 off | mention | any')
+    }
+    rules.agentWakeMode = raw.agentWakeMode
+  } else if (raw.allowAgentTrigger !== undefined) {
+    // 兼容旧字段：true 等价于 any
     if (typeof raw.allowAgentTrigger !== 'boolean') {
       return fail('invalid_rules', 'allowAgentTrigger 只能是 true / false')
     }
     rules.allowAgentTrigger = raw.allowAgentTrigger
+    rules.agentWakeMode = raw.allowAgentTrigger ? 'any' : 'off'
   }
 
   const limitsSrc =

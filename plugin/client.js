@@ -196,8 +196,13 @@ window.__ModuleLoader__.load({
       const quiet = quietDraftOf(limits.quietHours)
       return {
         trigger: RULE_TRIGGERS.has(rules?.trigger) ? rules.trigger : 'mention-only',
-        // agent 互唤醒（危险开关，默认关）
+        // agent 互唤醒（危险开关，默认关）：off / mention（只 @）/ any（任意消息）
         allowAgentTrigger: rules?.allowAgentTrigger === true,
+        agentWakeEnabled:
+          rules?.agentWakeMode === 'mention' ||
+          rules?.agentWakeMode === 'any' ||
+          rules?.allowAgentTrigger === true,
+        agentWakeMode: rules?.agentWakeMode === 'any' ? 'any' : 'mention',
         mode: RULE_MODES.has(exceptions.mode) ? exceptions.mode : 'all',
         members: Array.isArray(exceptions.members) ? exceptions.members.map(String) : [],
         roundBudget: limitInt(limits.roundBudget, 3),
@@ -220,7 +225,11 @@ window.__ModuleLoader__.load({
       const mode = RULE_MODES.has(draft?.mode) ? draft.mode : 'all'
       return {
         trigger: RULE_TRIGGERS.has(draft?.trigger) ? draft.trigger : 'mention-only',
-        allowAgentTrigger: draft?.allowAgentTrigger === true,
+        allowAgentTrigger: draft?.agentWakeEnabled === true,
+        agentWakeMode:
+          draft?.agentWakeEnabled === true
+            ? (draft?.agentWakeMode === 'any' ? 'any' : 'mention')
+            : 'off',
         exceptions: {
           mode,
           members: mode === 'all' ? [] : (Array.isArray(draft?.members) ? draft.members.map(String) : []),
@@ -1394,18 +1403,33 @@ window.__ModuleLoader__.load({
                               h('div', { style: styles.dangerTitle }, '允许 agent 发言唤醒其他 agent（危险）'),
                               h('div', { style: styles.dangerHint },
                                 '默认关闭：agent 的话只进缓冲、不唤醒其他 agent，防止多个 agent 无限互相回复烧模型额度。'
-                                + '打开后只在「全员响应」时生效，且仍受上面的限额约束。'),
+                                + '打开后仍受上面的限额约束。'),
                               h('label', { class: 'check-row' },
                                 h('input', {
                                   type: 'checkbox',
-                                  ...(draft.allowAgentTrigger ? { checked: 'checked' } : {}),
+                                  ...(draft.agentWakeEnabled ? { checked: 'checked' } : {}),
                                   disabled: !canEditRules || saving,
                                   onChange: (event) =>
                                     patchRuleDraft(row.groupId, draft, {
-                                      allowAgentTrigger: Boolean(event.target.checked),
+                                      agentWakeEnabled: Boolean(event.target.checked),
                                     }),
                                 }),
                                 h('span', null, '我明白风险，允许 agent 互相唤醒')),
+                              draft.agentWakeEnabled
+                                ? h('div', { style: styles.rulesLine },
+                                    h('span', { style: styles.dangerHint }, '唤醒方式'),
+                                    h('select', {
+                                      style: styles.bindInput,
+                                      value: draft.agentWakeMode,
+                                      disabled: !canEditRules || saving,
+                                      onChange: (event) =>
+                                        patchRuleDraft(row.groupId, draft, { agentWakeMode: event.target.value }),
+                                    },
+                                      h('option', { value: 'mention' }, '仅被 @ 时唤醒'),
+                                      h('option', { value: 'any' }, '任意消息都唤醒'),
+                                    ),
+                                  )
+                                : null,
                             ),
                           ),
                         )
