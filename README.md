@@ -17,7 +17,7 @@
 Pod App ──► Pod 中继 ◄──SSE/POST── dsh-podbridge ──prompt/事件──► DSH 会话
 ```
 
-当前版本 **0.2.0**；协议正本见 [`docs/podbridge-协议-v2.md`](docs/podbridge-协议-v2.md)。
+协议正本见 [`docs/podbridge-协议-v2.md`](docs/podbridge-协议-v2.md)。
 
 ---
 
